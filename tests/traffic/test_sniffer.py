@@ -73,3 +73,30 @@ def test_arp_packet_forwarded_to_analyzer():
     assert len(alerts) == 1
     assert alerts[0].alert_type == "arp_spoofing"
     assert sniffer.get_stats() == {}
+
+
+def test_return_traffic_does_not_trigger_false_port_scan():
+    analyzer = TrafficAnalyzer(port_scan_threshold=10)
+    sniffer = Sniffer(interface="lo", analyzer=analyzer)
+
+    # Respuestas del router (SYN+ACK, ACK, RST) hacia 20 puertos efímeros locales
+    for eph in range(40000, 40020):
+        sniffer._process_packet(
+            IP(src="192.168.1.1", dst="192.168.1.7") / TCP(sport=443, dport=eph, flags="SA")
+        )
+        sniffer._process_packet(
+            IP(src="192.168.1.1", dst="192.168.1.7") / UDP(sport=53, dport=eph)
+        )
+
+    assert analyzer.get_recent_alerts() == []
+
+    # En cambio, paquetes TCP SYN puros (sin ACK) sí detectan escaneo real
+    for port in range(20, 35):
+        sniffer._process_packet(
+            IP(src="192.168.1.99", dst="192.168.1.7") / TCP(sport=55555, dport=port, flags="S")
+        )
+
+    alerts = analyzer.get_recent_alerts()
+    assert len(alerts) == 1
+    assert alerts[0].alert_type == "port_scan"
+    assert alerts[0].source_ip == "192.168.1.99"

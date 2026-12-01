@@ -55,10 +55,15 @@ def test_extended_traffic_anomalies_and_dns_queries():
         [
             {"src_ip": "192.168.1.10", "domain": "example.org", "query_type": "1", "timestamp": 110.0},
             {"src_ip": "192.168.1.10", "domain": "example.org", "query_type": "1", "timestamp": 111.0},
+            {"src_ip": "192.168.1.10", "domain": "1.1.168.192.in-addr.arpa", "query_type": "12", "timestamp": 112.0},
         ]
     )
     domains = db.get_top_domains(src_ip="192.168.1.10")
+    assert len(domains) == 1
     assert domains[0]["domain"] == "example.org"
     assert domains[0]["hits"] == 2
+
+    all_domains = db.get_top_domains(src_ip="192.168.1.10", include_reverse_dns=True)
+    assert len(all_domains) == 2
 
     db.close()

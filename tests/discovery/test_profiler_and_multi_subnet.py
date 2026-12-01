@@ -4,11 +4,19 @@ from unittest.mock import MagicMock, patch
 
 from lanmon.discovery.profiler import (
     DeviceProfiler,
+    NetworkInterfaceInfo,
     classify_device,
     discover_local_subnets,
     infer_os_from_ttl,
+    is_randomized_mac,
 )
-from lanmon.discovery.scanner import Device, L3Scanner, MultiSubnetScanner, Scanner
+from lanmon.discovery.scanner import (
+    Device,
+    L3Scanner,
+    LocalHostScanner,
+    MultiSubnetScanner,
+    Scanner,
+)
 
 
 def test_infer_os_from_ttl():
@@ -109,3 +117,29 @@ def test_device_profiler_probes_ports(mock_socket_cls):
     assert open_ports == (22,)
     assert dev_type == "Server/Linux"
     assert os_guess == "Linux/Unix"
+
+
+def test_is_randomized_mac():
+    assert is_randomized_mac("fe:bc:85:c7:a1:fb") is True
+    assert is_randomized_mac("be:d8:f2:48:62:92") is True
+    assert is_randomized_mac("e0:a1:ce:ef:21:f2") is False
+    assert is_randomized_mac("l3:10.0.0.1") is False
+
+
+@patch("lanmon.discovery.scanner.discover_local_subnets")
+def test_local_host_scanner_returns_monitor_host(mock_discover):
+    mock_discover.return_value = [
+        NetworkInterfaceInfo(
+            name="wlo1",
+            ip="192.168.1.7",
+            netmask="255.255.255.0",
+            subnet="192.168.1.0/24",
+            mac="4c:23:38:6c:56:15",
+        )
+    ]
+    scanner = LocalHostScanner(interface="wlo1")
+    devices = scanner.scan()
+    assert len(devices) == 1
+    assert devices[0].ip == "192.168.1.7"
+    assert devices[0].device_type == "Monitor Host"
+    assert devices[0].discovery_method == "local_iface"

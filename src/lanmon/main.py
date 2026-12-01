@@ -11,12 +11,19 @@ from lanmon.discovery.profiler import DeviceProfiler, discover_local_subnets
 from lanmon.discovery.scanner import (
     ArpScanner,
     L3Scanner,
+    LocalHostScanner,
     MultiSubnetScanner,
     Scanner,
     validate_subnet,
 )
 from lanmon.security.audit_log import AuditLogger
-from lanmon.security.privileges import can_capture_raw_packets
+from lanmon.security.privileges import (
+    can_capture_raw_packets,
+    drop_privileges_keep_net_raw,
+    has_net_raw_capability,
+    prevent_privilege_escalation,
+    resolve_unprivileged_user,
+)
 from lanmon.storage.db import Database
 from lanmon.tracker.tracker import Tracker
 from lanmon.traffic.analyzer import TrafficAnalyzer
@@ -66,6 +73,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="audit.log",
         help="Ruta del registro de auditoría JSON-lines (default: audit.log)",
     )
+    parser.add_argument(
+        "--run-as",
+        default=None,
+        help="Usuario sin privilegios al que bajar tras iniciar con sudo (default: SUDO_USER o nobody)",
+    )
     return parser
 
 
@@ -77,6 +89,30 @@ def _parse_subnets_arg(raw: Optional[str]) -> list[str]:
         if not validate_subnet(sub):
             raise ValueError(f"Subred inválida o rango no permitido: {sub}")
     return subnets
+
+
+def _enforce_least_privilege(preferred_user: Optional[str] = None) -> tuple[bool, str]:
+    """Baja de root al usuario sin privilegios y bloquea cualquier re-escalada vía kernel.
+
+    Se ejecuta en modo single-thread antes de abrir DB, logs o hilos de red para que
+    ningún hilo o librería C (libpcap, SQLCipher) opere como root ni conserve Saved UID=0.
+    """
+    if sys.platform != "linux":
+        return True, "non-linux"
+
+    if os.geteuid() == 0:
+        target_user = resolve_unprivileged_user(preferred_user)
+        ok = drop_privileges_keep_net_raw(target_user)
+        if not ok or os.geteuid() == 0:
+            return False, (
+                f"Error de seguridad: no se pudo bajar privilegios a '{target_user}' "
+                "conservando CAP_NET_RAW."
+            )
+        return True, target_user
+
+    # Ya corre sin root (ej. con CAP_NET_RAW asignada): activar PR_SET_NO_NEW_PRIVS
+    prevent_privilege_escalation()
+    return True, os.environ.get("USER", "unprivileged")
 
 
 def build_engine(args: argparse.Namespace, db_key: str) -> LanMonitorEngine:
@@ -93,7 +129,8 @@ def build_engine(args: argparse.Namespace, db_key: str) -> LanMonitorEngine:
     interface = args.interface or (local_ifaces[0].name if local_ifaces else None)
     profiler = DeviceProfiler()
 
-    scanners: list[Scanner] = [
+    scanners: list[Scanner] = [LocalHostScanner(interface=interface)]
+    scanners.extend(
         ArpScanner(
             subnet=sub,
             iface=interface,
@@ -101,7 +138,7 @@ def build_engine(args: argparse.Namespace, db_key: str) -> LanMonitorEngine:
             profile_ports=args.profile_ports,
         )
         for sub in l2_subnets
-    ]
+    )
     scanners.extend(
         L3Scanner(
             subnet=sub,
@@ -114,9 +151,20 @@ def build_engine(args: argparse.Namespace, db_key: str) -> LanMonitorEngine:
     scanner: Scanner = scanners[0] if len(scanners) == 1 else MultiSubnetScanner(scanners)
     event_bus = EventBus()
     audit_logger = AuditLogger(args.audit_log)
+    audit_logger.log(
+        "privileges_locked",
+        uid=os.getuid() if hasattr(os, "getuid") else None,
+        euid=os.geteuid() if hasattr(os, "geteuid") else None,
+        cap_net_raw=has_net_raw_capability(),
+    )
+
     db = Database(args.db_path, key=db_key)
-    tracker = Tracker(db=db, event_bus=event_bus)
-    analyzer = TrafficAnalyzer(event_bus=event_bus)
+    tracker = Tracker(db=db, event_bus=event_bus, offline_grace_scans=2)
+
+    # Evitar que los sondeos activos del propio monitor con --profile-ports generen auto-alertas
+    suppress_ips = {iface.ip for iface in local_ifaces} if args.profile_ports else set()
+    analyzer = TrafficAnalyzer(event_bus=event_bus, suppress_scan_for_ips=suppress_ips)
+
     sniffer = Sniffer(
         interface=interface,
         audit_logger=audit_logger,
@@ -143,7 +191,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not can_capture_raw_packets():
         print(
             "Error: Se requieren privilegios para sockets raw (ARP/sniffing). "
-            "Ejecuta con sudo/Administrador o asigna CAP_NET_RAW al binario de Python.",
+            "Ejecuta con sudo/Administrador o asigna CAP_NET_RAW.",
             file=sys.stderr,
         )
         return 1
@@ -154,6 +202,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             "Error: Debes definir la variable de entorno LANMON_DB_KEY para cifrar la base de datos.",
             file=sys.stderr,
         )
+        return 1
+
+    ok, detail = _enforce_least_privilege(getattr(args, "run_as", None))
+    if not ok:
+        print(detail, file=sys.stderr)
         return 1
 
     try:

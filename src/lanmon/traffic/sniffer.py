@@ -101,6 +101,30 @@ def _is_broadcast_or_multicast(dst_ip: str, dst_mac: Optional[str] = None) -> bo
     return False
 
 
+def _is_connection_attempt(packet: Any, src_port: Optional[int], dst_port: Optional[int]) -> bool:
+    """Determina si el paquete inicia una conexión (evita falsos port_scan en respuestas).
+
+    Para TCP exige bandera SYN sin ACK (descarta SYN+ACK, ACK, RST y tráfico de retorno
+    hacia puertos efímeros). Para UDP descarta respuestas desde puertos de servicio
+    conocidos hacia puertos efímeros locales (>= 1024).
+    """
+    if TCP is not None and packet.haslayer(TCP):
+        flags = getattr(packet[TCP], "flags", None)
+        if flags is None:
+            return False
+        flags_int = int(flags)
+        has_syn = bool(flags_int & 0x02)
+        has_ack = bool(flags_int & 0x10)
+        return has_syn and not has_ack
+
+    if UDP is not None and packet.haslayer(UDP):
+        if src_port in _WELL_KNOWN_UDP_PORTS and dst_port is not None and dst_port >= 1024:
+            return False
+        return dst_port is not None
+
+    return False
+
+
 def classify_packet_protocol(packet: Any) -> tuple[str, Optional[int], Optional[int]]:
     """Clasifica el protocolo L4/L7 de un paquete de forma segura.
 
@@ -207,12 +231,13 @@ class Sniffer:
             self._log_malformed(f"ip_parse_error: {exc}")
             return
 
-        # 3. Capa L4 / Protocolo
+        # 3. Capa L4 / Protocolo y detección de intento de conexión
         try:
-            protocol, _, dst_port = classify_packet_protocol(packet)
+            protocol, src_port, dst_port = classify_packet_protocol(packet)
+            conn_attempt = _is_connection_attempt(packet, src_port, dst_port)
         except (IndexError, AttributeError, TypeError, ValueError) as exc:
             self._log_malformed(f"l4_parse_error: {exc}")
-            protocol, dst_port = "Other", None
+            protocol, dst_port, conn_attempt = "Other", None, False
 
         # 4. Capa L2 destino (para detectar broadcast)
         dst_mac: Optional[str] = None
@@ -279,6 +304,7 @@ class Sniffer:
                 protocol=protocol,
                 is_broadcast=is_bcast,
                 timestamp=now,
+                is_connection_attempt=conn_attempt,
             )
 
     def get_stats(self, reset: bool = False) -> dict[str, TrafficStats]:

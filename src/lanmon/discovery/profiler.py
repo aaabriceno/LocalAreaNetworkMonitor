@@ -84,6 +84,18 @@ def discover_local_subnets(include_loopback: bool = False) -> list[NetworkInterf
     return interfaces
 
 
+def is_randomized_mac(mac: Optional[str]) -> bool:
+    """Detecta si una MAC es administrada localmente / aleatoria (bit LAA activo)."""
+    if not mac or mac.startswith("l3:") or ":" not in mac:
+        return False
+    try:
+        first_octet = int(mac.split(":", 1)[0], 16)
+    except ValueError:
+        return False
+    # Bit 0x02 = Locally Administered Address (LAA); excluir multicast (0x01)
+    return bool(first_octet & 0x02) and not bool(first_octet & 0x01)
+
+
 def infer_os_from_ttl(ttl: Optional[int]) -> Optional[str]:
     """Estima la familia de sistema operativo a partir del TTL inicial del paquete IP."""
     if ttl is None or ttl <= 0:

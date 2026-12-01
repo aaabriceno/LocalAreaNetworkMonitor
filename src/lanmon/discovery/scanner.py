@@ -9,7 +9,12 @@ from typing import Optional
 
 from scapy.all import ARP, Ether, conf, srp
 
-from lanmon.discovery.profiler import DeviceProfiler, classify_device
+from lanmon.discovery.profiler import (
+    DeviceProfiler,
+    classify_device,
+    discover_local_subnets,
+    is_randomized_mac,
+)
 
 _MIN_PREFIX_LENGTH = 16
 _SOCKET_TIMEOUT_LOCK = threading.Lock()
@@ -107,14 +112,16 @@ class ArpScanner(Scanner):
                 socket.setdefaulttimeout(old_timeout)
 
     def _resolve_vendor(self, mac: str) -> Optional[str]:
-        """Resuelve el fabricante a partir del prefijo OUI de la MAC."""
+        """Resuelve el fabricante a partir del prefijo OUI de la MAC o detecta MAC privada."""
         try:
             vendor = conf.manufdb._get_manuf(mac)
             if vendor and vendor != mac:
                 return vendor
-            return None
         except Exception:
-            return None
+            pass
+        if is_randomized_mac(mac):
+            return "Private/Randomized MAC"
+        return None
 
     def scan(self) -> list[Device]:
         """Realiza el barrido ARP y resuelve metadatos en paralelo."""
@@ -291,6 +298,44 @@ class L3Scanner(Scanner):
         return devices
 
 
+class LocalHostScanner(Scanner):
+    """Incluye las interfaces locales del propio equipo monitor en el inventario."""
+
+    def __init__(self, interface: Optional[str] = None):
+        self.interface = interface
+
+    def scan(self) -> list[Device]:
+        hostname = socket.gethostname()
+        devices: list[Device] = []
+        for iface in discover_local_subnets():
+            if self.interface and iface.name != self.interface:
+                continue
+            if not iface.mac:
+                continue
+            vendor: Optional[str] = None
+            try:
+                resolved = conf.manufdb._get_manuf(iface.mac)
+                if resolved and resolved != iface.mac:
+                    vendor = resolved
+            except Exception:
+                vendor = None
+            if vendor is None and is_randomized_mac(iface.mac):
+                vendor = "Private/Randomized MAC"
+            devices.append(
+                Device(
+                    ip=iface.ip,
+                    mac=iface.mac,
+                    hostname=f"{hostname} (This Host)",
+                    vendor=vendor,
+                    subnet=iface.subnet,
+                    device_type="Monitor Host",
+                    os_guess="Linux/Unix" if socket.has_ipv6 else None,
+                    discovery_method="local_iface",
+                )
+            )
+        return devices
+
+
 class MultiSubnetScanner(Scanner):
     """Combina múltiples escáneres (L2 local + L3 remoto) y deduplica resultados."""
 
@@ -303,9 +348,9 @@ class MultiSubnetScanner(Scanner):
         for scanner in self.scanners:
             for dev in scanner.scan():
                 existing = seen_by_ip.get(dev.ip)
-                # Preferir descubrimiento ARP (con MAC real) frente a L3 sintético
+                # Preferir descubrimiento L2 real (arp / local_iface) frente a L3 sintético
                 if existing is None or (
-                    existing.discovery_method != "arp" and dev.discovery_method == "arp"
+                    existing.discovery_method == "l3_tcp" and dev.discovery_method != "l3_tcp"
                 ):
                     seen_by_ip[dev.ip] = dev
         return list(seen_by_ip.values())

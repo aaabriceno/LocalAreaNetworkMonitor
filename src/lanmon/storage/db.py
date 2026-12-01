@@ -38,6 +38,8 @@ class Database:
     """Capa de persistencia cifrada con SQLCipher y soporte thread-safe con reintentos."""
 
     def __init__(self, path: str, key: str, max_retries: int = 3):
+        if max_retries < 1:
+            raise ValueError("max_retries debe ser >= 1")
         self._lock = threading.RLock()
         self._max_retries = max_retries
         self._conn = sqlcipher3.connect(path, check_same_thread=False)
@@ -48,17 +50,15 @@ class Database:
 
     def _run_with_retry(self, op: Callable[[], _T]) -> _T:
         """Ejecuta operaciones SQL con lock y reintento simple ante contención."""
-        last_exc: Optional[Exception] = None
         for attempt in range(self._max_retries):
             try:
                 with self._lock:
                     return op()
             except dbapi2.OperationalError as exc:
-                last_exc = exc
                 if "locked" not in str(exc).lower() or attempt == self._max_retries - 1:
                     raise
                 time.sleep(0.05 * (attempt + 1))
-        raise last_exc  # pragma: no cover
+        raise RuntimeError("No se pudo completar la operación en la base de datos")  # pragma: no cover
 
     def _init_schema(self) -> None:
         schema = _SCHEMA_PATH.read_text()
@@ -378,6 +378,7 @@ class Database:
         src_ip: Optional[str] = None,
         since: Optional[float] = None,
         limit: int = 20,
+        include_reverse_dns: bool = False,
     ) -> list[dict[str, Any]]:
         """Devuelve los dominios más consultados para análisis de patrones DNS."""
         clauses: list[str] = []
@@ -388,6 +389,9 @@ class Database:
         if since is not None:
             clauses.append("timestamp >= ?")
             params.append(since)
+        if not include_reverse_dns:
+            clauses.append("domain NOT LIKE '%.in-addr.arpa'")
+            clauses.append("domain NOT LIKE '%.ip6.arpa'")
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(limit)

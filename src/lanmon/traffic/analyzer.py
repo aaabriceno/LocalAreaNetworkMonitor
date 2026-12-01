@@ -54,6 +54,7 @@ class TrafficAnalyzer:
         beaconing_min_events: int = 6,
         beaconing_max_cv: float = 0.15,
         alert_cooldown_seconds: float = 60.0,
+        suppress_scan_for_ips: Optional[set[str]] = None,
     ):
         self._event_bus = event_bus
         self._scan_window = scan_window_seconds
@@ -67,6 +68,7 @@ class TrafficAnalyzer:
         self._beaconing_min_events = beaconing_min_events
         self._beaconing_max_cv = beaconing_max_cv
         self._alert_cooldown = alert_cooldown_seconds
+        self._suppress_scan_for_ips: set[str] = set(suppress_scan_for_ips or ())
 
         self._lock = threading.Lock()
         # src_ip -> deque[(timestamp, dst_ip, dst_port)]
@@ -146,6 +148,7 @@ class TrafficAnalyzer:
         protocol: str = "Other",
         is_broadcast: bool = False,
         timestamp: Optional[float] = None,
+        is_connection_attempt: bool = True,
     ) -> list[AnomalyAlert]:
         """Evalúa patrones en tiempo real por cada paquete IP observado."""
         now = time.time() if timestamp is None else timestamp
@@ -180,8 +183,12 @@ class TrafficAnalyzer:
                         )
                     )
 
-            # 2. Detección de Port Scanning (vertical y horizontal)
-            if dst_port is not None or dst_ip:
+            # 2. Detección de Port Scanning (solo paquetes iniciadores de conexión)
+            if (
+                is_connection_attempt
+                and src_ip not in self._suppress_scan_for_ips
+                and (dst_port is not None or dst_ip)
+            ):
                 hist = self._port_history[src_ip]
                 hist.append((now, dst_ip, dst_port))
                 cutoff = now - self._scan_window
