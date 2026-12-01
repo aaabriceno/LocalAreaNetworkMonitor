@@ -11,6 +11,28 @@ def check_required_privileges() -> bool:
         return ctypes.windll.shell32.IsUserAnAdmin() != 0
     return os.geteuid() == 0
 
+
+def has_net_raw_capability() -> bool:
+    """Detecta si el proceso posee CAP_NET_RAW efectiva en Linux sin ser root."""
+    if sys.platform != "linux":
+        return False
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("CapEff:"):
+                    hex_mask = line.split(":", 1)[1].strip()
+                    cap_eff = int(hex_mask, 16)
+                    # CAP_NET_RAW es el bit 13 según <linux/capability.h>
+                    return bool(cap_eff & (1 << 13))
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def can_capture_raw_packets() -> bool:
+    """Retorna True si el proceso es administrador/root o tiene CAP_NET_RAW."""
+    return check_required_privileges() or has_net_raw_capability()
+
 def prevent_privilege_escalation() -> bool:
     """ Activa PR_SET_NO_NEW_PRIVS en el kernel de Linux
     
